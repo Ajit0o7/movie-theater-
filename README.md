@@ -8,6 +8,7 @@ A zero-install watch-party web app, inspired by [Kosmi](https://app.kosmi.io/) b
 - **YouTube**: paste any YouTube link (`watch`, `youtu.be`, `shorts`, `live`, with `?t=` start times). Everyone plays it in sync through the official embedded player.
 - **Sharp on slow internet**: screen/tab capture and file streaming have quality presets: **Eco** 1080p at 2.5 Mbps (the default, works on 2–5 Mbps), **Cinema** 1440p at 5 Mbps, **Max** 4K at 10 Mbps, and **Smooth** 1080p60 for sports and games. The cinema presets never drop resolution. The most efficient codec the device can encode smoothly is chosen automatically (AV1 > VP9 > H.264). Viewers keep an 800 ms buffer that absorbs network hiccups, and movie audio is Opus stereo at 160 kbps.
 - **Separate audio paths**: movie audio is sent as Opus stereo at 160 kbps with echo cancellation, noise suppression and AGC turned **off**. Voice uses its own track with all of those **on**. The mixer has separate Movie and Voice volume sliders.
+- **Every soundtrack plays, like in VLC**: browsers can't decode Dolby Digital (AC-3), Dolby Digital Plus (E-AC-3, the "DDP5.1" of web releases), DTS or TrueHD, so those files play with picture but no sound. The app spots them from the file's header and converts the sound inside the browser as the movie plays (ffmpeg compiled to WebAssembly, in a worker), in lossless chunks just ahead of the playhead, locked to the picture. Sound starts about half a second after opening or seeking. Files with several audio tracks (dual audio) get an **Audio track** picker in the mixer, and the language you pick is remembered for the next movie.
 - **Translucent chat drawer**: it slides over the movie instead of shrinking it, and messages that arrive while it's closed show up as toasts. Or turn on **floating chat** (`D`): new messages glide across the top of the movie in lanes, Niconico-style.
 - **Floating reactions**: 🍿 ❤️ 😂 👏 😱 🔥 😭 👀 drift up the screen for everyone. Each one is stamped with the movie time, and the timeline shows where the room reacted most; click a marker to jump to that moment.
 - **Shared subtitles**: drop an `.srt` or `.vtt` file anywhere on the screen and everyone gets it. Size, colour, font and background are each viewer's own, and so is a timing offset (`[` / `]`) for files that are slightly out of sync.
@@ -107,7 +108,8 @@ Some limits come from browsers or networks and can't be removed by a web app. Th
 | --- | --- | --- |
 | Friends on mobile data, campus, hotel or office Wi-Fi can't connect | These networks block direct browser-to-browser connections | Uses a TURN relay when one is configured (see **TURN relay**); otherwise explains the cause in the error message. |
 | Streaming a file or screen to many people stutters | Every viewer gets a separate copy from the host's upload and CPU (peer-to-peer mesh) | Each viewer's share shrinks as the room grows (for example, Cinema to 5 people uses about 10 Mbps instead of 25), and so do webcams. The host gets a warning from 3 viewers up. For big groups, *Video link* and *Same file everywhere* send no video from the host. A media server (SFU) would remove the limit, but it's a separate service this app doesn't include. |
-| A file plays silently or without a picture | Browsers can't decode Dolby (AC-3/E-AC-3), DTS and often HEVC | Detects it a few seconds in and shows a one-line `ffmpeg` fix: `ffmpeg -i in.mkv -c:v copy -c:a aac -b:a 192k out.mp4` for the audio, or re-encode with `-c:v libx264` for HEVC. |
+| A file's sound is Dolby (AC-3/E-AC-3), DTS or TrueHD, so a browser plays it silently | Browsers have no decoders for these (VLC brings its own) | Converts the soundtrack in the browser as it plays (see **How unplayable sound is converted**). With *Stream a file*, friends get the converted sound. Needs Chrome, Edge or Firefox on a computer or Android; elsewhere it shows a one-line `ffmpeg` fix (`ffmpeg -i in.mkv -c:v copy -c:a aac -b:a 192k out.mp4`). A *Video link* with such sound gets a suggestion to use the downloaded file instead, since converting would download the whole video twice. |
+| A file plays without a picture | Browsers often can't decode HEVC/H.265 (Chrome and Edge can when the graphics card does) | Detects it a few seconds in and shows a one-line `ffmpeg` fix: re-encode with `-c:v libx264`. |
 | Safari can't *Stream a file* | WebKit has no `captureStream()` | Says so and suggests *Same file everywhere*, or hosting from Chrome, Edge or Firefox. |
 | No screen sharing on phones | Mobile browsers don't support screen capture | The option is hidden on phones. |
 | Volume sliders do nothing on iPhone/iPad | iOS ignores media volume; only the side buttons change it | The sliders still mute at 0, and the mixer explains this. |
@@ -173,7 +175,24 @@ public/
   js/phone-link.js The computer's side of a phone pairing (commands, state, phone camera)
   js/remote.js     The phone remote page
   js/media.js      Capture constraints (4K display, voice vs. movie audio)
+  js/media-sniff.js       A file's audio tracks, read from its header (Matroska/WebM, MP4/MOV)
+  js/soundtrack-ui.js     Which track plays (like VLC), the audio track picker, streaming converted sound
+  js/soundtrack.js        Plays a soundtrack the browser can't, locked to the <video>
+  js/soundtrack-worker.js ffmpeg (WebAssembly) in a worker: lists tracks, converts chunks to FLAC
+  js/soundtrack-plan.js   What to convert next, what to drop, drift steering, track choice (unit-tested)
 ```
+
+The ffmpeg core (`@ffmpeg/core`, 31 MB, 10 MB gzipped) is served from `node_modules` at `/vendor/ffmpeg/` and only downloaded by a browser that needs to convert a soundtrack; it is then cached.
+
+### How unplayable sound is converted
+
+When a file is opened (*Same file everywhere* or *Stream a file*), its header (a few KB) lists the audio tracks. The track VLC would play (the language picked last time, else the file's default) is played by the browser when it can. Otherwise:
+
+1. A worker runs ffmpeg on the file straight from disk (nothing is copied into memory) and converts the track to stereo **FLAC** in fragmented MP4, 6 s first (so sound starts fast), then 30 s at a time, about 100× faster than real time.
+2. A hidden `<audio>` plays the chunks through MediaSource. FLAC is lossless and chunk boundaries are cut on exact samples, so the joins are seamless. About a minute is kept ready ahead; older audio is dropped to stay within the browser's audio buffer.
+3. The `<audio>` follows the `<video>`: play, pause, seeks, buffering, and the room's ±5% sync nudges (pitch-preserved). Drift is steered away by up to ±4% playback rate; a jump of more than 0.3 s re-seeks, aiming ahead by the measured start-up delay. Measured against the browser's own decoding of the same track, the converted sound lands within about 15 ms of the picture.
+
+If the header can't be read (other containers), the first seconds of playback show whether sound was decoded, and the first audio track is converted if not.
 
 **Sync model.** The server holds the authoritative playback clock as `{ playing, time, serverTime }`. Clients estimate their offset from server time with ping round-trips, extrapolate the expected position, and steer toward it. Under 0.25 s of drift is ignored. Up to 1.5 s is closed by nudging `playbackRate` ±5%. Beyond that, a viewer who is *behind* jumps ahead (aiming past the target by their measured seek delay, never past the end). A viewer who is *ahead* pauses for the gap instead of seeking back, which would discard buffered video. UI actions are sent as *intents* (`PLAY`/`PAUSE`/`SEEK`) rather than inferred from `<video>` events, so applying a remote change never echoes back to the server.
 

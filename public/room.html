@@ -280,6 +280,11 @@
           <span>Movie <output id="movie-vol-out">100%</output></span>
           <input type="range" id="movie-vol" min="0" max="100" value="100">
         </label>
+        <div class="audio-tracks" id="audio-tracks-block" hidden>
+          <span class="subs-label">Audio track</span>
+          <div class="track-list" id="audio-tracks" role="radiogroup" aria-label="Audio track"></div>
+          <p class="hint" id="audio-track-status"></p>
+        </div>
         <label class="slider-field">
           <span>Voices <output id="voice-vol-out">100%</output></span>
           <input type="range" id="voice-vol" min="0" max="100" value="100">
