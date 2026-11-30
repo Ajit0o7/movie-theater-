@@ -54,6 +54,8 @@ import { lanAddresses, loadOrCreateCert } from './tls.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+// ffmpeg compiled to WebAssembly: decodes movie soundtracks browsers can't play (Dolby, DTS…).
+const FFMPEG_CORE_DIR = path.join(__dirname, '..', 'node_modules', '@ffmpeg', 'core', 'dist', 'esm');
 const EMPTY_ROOM_TTL_MS = 5 * 60 * 1000;
 export const HOST_GRACE_MS = 60 * 1000;
 
@@ -70,6 +72,11 @@ export function createCinemaServer({ env = process.env, tls = null, ice = create
   app.use(compression()); // gzip: the client's JS/CSS shrink ~4x (Socket.io compresses its own)
   app.use(express.json({ limit: '10kb' }));
   app.use(express.static(PUBLIC_DIR, { extensions: ['html'] }));
+  // 31 MB (10 MB gzipped), fetched only when a movie needs its sound converted. Cached for a
+  // week and revalidated by ETag after that, so an upgraded core is still picked up.
+  const coreFiles = new Set(['ffmpeg-core.js', 'ffmpeg-core.wasm']);
+  app.use('/vendor/ffmpeg', (req, res, next) => (coreFiles.has(req.path.slice(1)) ? next() : res.sendStatus(404)));
+  app.use('/vendor/ffmpeg', express.static(FFMPEG_CORE_DIR, { maxAge: '7d', fallthrough: false }));
 
   app.get('/api/config', async (_req, res) => {
     res.set('Cache-Control', 'no-store'); // TURN credentials are short-lived

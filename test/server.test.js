@@ -41,6 +41,21 @@ test('creates rooms and serves the theater page', async () => {
   assert.ok(cfg.iceServers.length >= 1);
 });
 
+test('serves the in-browser audio converter (ffmpeg core), cacheable and compressed', async () => {
+  const js = await fetch(`${baseUrl}/vendor/ffmpeg/ffmpeg-core.js`, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(js.status, 200);
+  assert.match(js.headers.get('content-type'), /javascript/);
+  assert.match(await js.text(), /createFFmpegCore/);
+  const wasm = await fetch(`${baseUrl}/vendor/ffmpeg/ffmpeg-core.wasm`, { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(wasm.status, 200);
+  assert.equal(wasm.headers.get('content-type'), 'application/wasm', 'needed for streaming compilation');
+  assert.match(wasm.headers.get('cache-control'), /max-age=\d{5,}/, 'a 31 MB file must not be downloaded on every visit');
+  assert.equal(wasm.headers.get('content-encoding'), 'gzip');
+  const bytes = new Uint8Array(await wasm.arrayBuffer());
+  assert.deepEqual([...bytes.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], 'a WebAssembly module');
+  assert.equal((await fetch(`${baseUrl}/vendor/ffmpeg/package.json`)).status, 404, 'only the core files are exposed');
+});
+
 test('two participants: presence, signaling relay, two-way sync, chat and reactions', async () => {
   const a = await client();
   const b = await client();

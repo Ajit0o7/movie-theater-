@@ -21,6 +21,7 @@ import { REACTIONS, Reactions } from './reactions.js';
 import { PhoneLink } from './phone-link.js';
 import { MOVIE_JITTER_BUFFER_MS, PeerManager, meshBudget } from './rtc.js';
 import { DEFAULT_SUB_STYLE, setupSubtitles } from './subtitles-ui.js';
+import { setupSoundtracks } from './soundtrack-ui.js';
 import { TimelineMoments } from './moments.js';
 import { SpatialVoices } from './spatial.js';
 import { LaserLayer, setupLaserInput } from './laser.js';
@@ -53,6 +54,7 @@ const settings = {
   danmaku: false, // chat messages float across the movie
   brightness: 1, // dimming from a swipe on the left half (0.2–1)
   quality: DEFAULT_PRESET,
+  audioLanguage: null, // the audio track language picked last time (e.g. 'hin'), like VLC's preference
   ...storage.get('cinema.settings', {}),
 };
 settings.subStyle = { ...DEFAULT_SUB_STYLE, ...settings.subStyle };
@@ -83,9 +85,26 @@ const local = {
   name: '',
   camTrack: null,
   micTrack: null,
-  own: null, // media this client is the source of: { key, type, url?, display?, capture?, monitor? }
-  localCopy: null, // { key, url } for 'local' sources
+  own: null, // media this client is the source of: { key, type, url?, file?, display?, capture?, monitor? }
+  localCopy: null, // { key, url, file } for 'local' sources
 };
+
+// Movie files whose sound the browser can't play (Dolby, DTS…) get it converted as they play,
+// and files with several audio tracks get a picker in the mixer.
+const soundtracks = setupSoundtracks({
+  player,
+  toast,
+  getLanguage: () => settings.audioLanguage,
+  setLanguage: (lang) => {
+    settings.audioLanguage = lang;
+    storage.set('cinema.settings', settings);
+  },
+  onChange: () => {
+    applyMovieVolume();
+    publishOwnStream();
+  },
+  onBlocked: () => ($('#unblock').hidden = false),
+});
 
 let socket = null;
 
@@ -453,7 +472,8 @@ function teardownSession() {
 /** The movie tracks this client is broadcasting, if any (screen capture or captured file). */
 function ownMovieTracks() {
   const media = local.own?.display ?? local.own?.capture ?? null;
-  return { video: media?.getVideoTracks()[0] ?? null, audio: media?.getAudioTracks()[0] ?? null };
+  const converted = local.own?.type === 'stream' ? soundtracks.captureTrack() : null;
+  return { video: media?.getVideoTracks()[0] ?? null, audio: converted ?? media?.getAudioTracks()[0] ?? null };
 }
 
 // ---------------------------------------------------------------------------
@@ -709,7 +729,7 @@ $('#stream-file').addEventListener('change', async (e) => {
   }
   releaseOwnMedia();
   const id = newSourceId();
-  local.own = { key: plannedKey('stream', id), type: 'stream', url: URL.createObjectURL(file), pending: true };
+  local.own = { key: plannedKey('stream', id), type: 'stream', url: URL.createObjectURL(file), file, pending: true };
   if (!(await setSource({ type: 'stream', id, name: file.name }))) releaseOwnMedia();
   else warnIfBigRoom();
 });
@@ -739,7 +759,7 @@ $('#local-pick-input').addEventListener('change', (e) => {
 
 function setLocalCopy(key, file, pending = false) {
   if (local.localCopy) URL.revokeObjectURL(local.localCopy.url);
-  local.localCopy = { key, url: URL.createObjectURL(file), pending };
+  local.localCopy = { key, url: URL.createObjectURL(file), file, pending };
 }
 
 async function shareScreen() {
@@ -810,6 +830,7 @@ function releaseOwnMedia() {
 }
 
 function clearPlayer() {
+  soundtracks.clear();
   $('#unblock').hidden = true;
   player.pause();
   player.srcObject = null;
@@ -862,6 +883,7 @@ function renderSource() {
   }
 
   if (source.type !== 'youtube') unmountYouTube();
+  let playerFile = null; // the local file the <video> plays, if any
 
   switch (source.type) {
     case 'url':
@@ -877,6 +899,7 @@ function renderSource() {
       if (local.localCopy) {
         show(null);
         loadPlayer(key, { src: local.localCopy.url });
+        playerFile = local.localCopy.file;
       } else {
         clearPlayer();
         $('#local-pick-title').textContent = `Open your copy of “${source.name}”`;
@@ -896,6 +919,7 @@ function renderSource() {
         show(null);
         if (source.type === 'stream') {
           loadPlayer(key, { src: local.own.url });
+          playerFile = local.own.file;
         } else {
           // Preview your own capture silently; you already hear the tab itself.
           loadPlayer(key, { srcObject: local.own.display, muted: true });
@@ -929,6 +953,8 @@ function renderSource() {
       clearPlayer();
       show('#empty-state');
   }
+  if (playerFile) soundtracks.load(key, playerFile);
+  else soundtracks.clear();
   applyMovieVolume();
   $('#stop-source').hidden = source.type === 'none';
   $('#now-playing').textContent = source.type === 'none' ? '' : (source.type === 'youtube' && yt?.title) || source.name || '';
@@ -965,8 +991,10 @@ function unmountYouTube() {
 /**
  * Files that "play" but are silent or black. Browsers have no decoders for Dolby (AC-3/E-AC-3)
  * or DTS audio, and often none for HEVC/H.265 video, which are common in .mkv files; the
- * player then runs without sound or picture and no error is raised. A few seconds into
- * playback, check that audio was decoded and a picture exists, and explain the fix.
+ * player then runs without sound or picture and no error is raised. Local files with such
+ * sound are normally spotted from their header and converted (soundtrack-ui.js); a few
+ * seconds into playback this checks that sound and a picture really arrive, converts the
+ * sound when it didn't, and explains what can't be fixed here.
  */
 const decodeChecked = new Set(); // keys checked, or with a check scheduled
 function checkDecodability() {
@@ -984,9 +1012,11 @@ function checkDecodability() {
     }
     const noPicture = player.videoWidth === 0;
     // Chrome/Edge count decoded audio bytes; Firefox says whether there is audio at all.
+    // A converted soundtrack plays from its own element, so the <video> stays silent then.
     const noSound =
-      ('webkitAudioDecodedByteCount' in player && player.webkitAudioDecodedByteCount === 0) ||
-      ('mozHasAudio' in player && player.mozHasAudio === false);
+      !soundtracks.active &&
+      (('webkitAudioDecodedByteCount' in player && player.webkitAudioDecodedByteCount === 0) ||
+        ('mozHasAudio' in player && player.mozHasAudio === false));
     const name = /\.(mkv|mp4|m4v|mov|avi|webm)$/i.test(source.name || '') ? source.name : 'movie.mkv';
     const out = name.replace(/\.[^.]+$/, '') + '-web.mp4';
     if (noPicture) {
@@ -994,9 +1024,16 @@ function checkDecodability() {
         `This file plays without a picture: its video format (probably HEVC/H.265) isn’t supported by this browser. Convert it once with: ffmpeg -i "${name}" -c:v libx264 -crf 20 -c:a aac -b:a 192k "${out}"`,
         { tone: 'warn', duration: 20000 },
       );
+    } else if (noSound && soundtracks.noSoundDetected()) {
+      // Converting it now; soundtrack-ui says so.
+    } else if (noSound && source.type === 'url') {
+      toast(
+        'No sound is coming from this link. Its audio is probably Dolby (AC-3) or DTS, which browsers can’t play. Use “Same file everywhere” or “Stream a file” with the downloaded file instead: the app converts that sound as it plays.',
+        { tone: 'warn', duration: 15000 },
+      );
     } else if (noSound) {
       toast(
-        `No sound is coming from this file. If it should have sound, its audio is probably Dolby (AC-3) or DTS, which browsers can’t play. Convert just the audio (fast, picture untouched): ffmpeg -i "${name}" -c:v copy -c:a aac -b:a 192k "${out}"`,
+        `No sound is coming from this file, and this browser can’t convert it. If it should have sound, its audio is probably Dolby (AC-3) or DTS. Open it in Chrome or Edge, or convert just the audio once (fast, picture untouched): ffmpeg -i "${name}" -c:v copy -c:a aac -b:a 192k "${out}"`,
         { tone: 'warn', duration: 20000 },
       );
     }
@@ -1036,23 +1073,33 @@ player.addEventListener('loadedmetadata', () => {
   const captured = captureElement(player);
   if (!captured) return;
   own.capture = captured.stream;
-  const publish = () => {
-    const video = captured.stream.getVideoTracks()[0] ?? null;
-    const audio = captured.stream.getAudioTracks()[0] ?? null;
-    if (video) video.contentHint = 'motion';
-    if (audio) audio.contentHint = 'music';
-    session?.rtc.setTrack('movieVideo', video);
-    session?.rtc.setTrack('movieAudio', audio);
-    if (captured.needsMonitor && audio && !own.monitor) {
-      own.monitor = new Audio();
-      own.monitor.srcObject = new MediaStream([audio]);
-      own.monitor.play().catch(() => {});
-      applyMovieVolume();
-    }
-  };
-  captured.stream.addEventListener('addtrack', publish);
-  publish();
+  own.needsMonitor = captured.needsMonitor;
+  captured.stream.addEventListener('addtrack', publishOwnStream);
+  publishOwnStream();
 });
+
+/**
+ * Sends the file we stream to the room: its picture, and its sound, which is the converted
+ * soundtrack when the browser couldn't play the file's own (a Dolby or DTS track).
+ */
+function publishOwnStream() {
+  const own = local.own;
+  if (!own?.capture || own.type !== 'stream') return;
+  const video = own.capture.getVideoTracks()[0] ?? null;
+  const converted = soundtracks.captureTrack();
+  const audio = converted ?? own.capture.getAudioTracks()[0] ?? null;
+  if (video) video.contentHint = 'motion';
+  if (audio) audio.contentHint = 'music';
+  session?.rtc.setTrack('movieVideo', video);
+  session?.rtc.setTrack('movieAudio', audio);
+  if (own.needsMonitor && audio && !converted && !own.monitor) {
+    // Firefox silences an element it captures: play the captured sound back here.
+    own.monitor = new Audio();
+    own.monitor.srcObject = new MediaStream([audio]);
+    own.monitor.play().catch(() => {});
+    applyMovieVolume();
+  }
+}
 
 function ownerName(id) {
   if (id === session?.selfId) return 'your';
@@ -1375,8 +1422,12 @@ const volumeLocked = (() => {
 if (volumeLocked) $('#volume-locked-note').hidden = false;
 
 function applyMovieVolume() {
+  const muted = player.dataset.forceMuted === '1' || settings.movieVolume === 0;
   player.volume = settings.movieVolume;
-  player.muted = player.dataset.forceMuted === '1' || settings.movieVolume === 0;
+  // With a converted soundtrack, the file's own sound (if the browser plays any) is the
+  // wrong track: only the soundtrack is heard.
+  player.muted = muted || soundtracks.active;
+  soundtracks.applyVolume(settings.movieVolume, muted);
   if (yt) yt.volume = settings.movieVolume;
   if (local.own?.monitor) local.own.monitor.volume = settings.movieVolume;
 }
@@ -1474,6 +1525,8 @@ async function updateStats() {
   } else {
     lines.push(['Mode', sync.source.type === 'url' ? 'Direct link (each viewer streams the source)' : 'Local copy (nothing sent over the network)']);
   }
+  const sound = soundtracks.statsLine();
+  if (sound) lines.push(['Sound', sound]);
   const m = media();
   if (sync.isController && sync.state?.playing) lines.push(['Buffering (30 s)', `${Math.round(sync.bufferingShare * 100)}%`]);
   lines.push(['Drift', sync.isController && m.readyState ? `${((m.currentTime - sync.expectedTime()) * 1000).toFixed(0)} ms` : '—']);
@@ -1660,6 +1713,7 @@ renderQualityPicker();
 $('#unblock').addEventListener('click', () => {
   $('#unblock').hidden = true;
   session?.sync.unblock();
+  soundtracks.unblock();
   if (player.srcObject) player.play().catch(() => {});
 });
 
